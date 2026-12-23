@@ -252,7 +252,7 @@ const README: &[u8] = b"Sovereign Root Workspace\n- apps/sys/  : Standalone exec
 const DEMO_SH: &[u8] = b"#!/bin/sh\n# Sovereign Shell Demonstration\nMSG=\"AxiomOS On-Device Shell Engine\"\necho $MSG\necho \"Active shell: $SHELL\"\necho \"Files in current directory:\"\nls /vaults/root\necho \"Script completed successfully.\"\n\0";
 const MATH_C: &[u8] = b"int fib(int n) {\n    if (n <= 1) return n;\n    return fib(n - 1) + fib(n - 2);\n}\n\nint main() {\n    int f;\n    char* mem;\n    printf(\"=== Sovereign On-Device C Compiler (crun) ===\\n\");\n    f = fib(7);\n    printf(\"fib(7) = %d\\n\", f);\n    mem = malloc(32);\n    strcpy(mem, \"Heap Allocation OK\");\n    printf(\"Dynamic Allocation Test: %s\\n\", mem);\n    free(mem);\n    printf(\"C execution verified!\\n\");\n    return 0;\n}\n\0";
 const CAPS_LEDGER: &[u8] = b"# AxiomOS Capability Ledger v1.0\necho.bin        console:write,storage:write\nls.bin          console:write,storage:read\ncat.bin         console:write,storage:read\nwhoami.bin      console:write\naxe.bin         console:all,storage:all\nproc.bin        console:all,storage:read\nworker.bin      console:write\nsh.bin          console:all,storage:all\ncrun.bin        console:all,storage:all\n\0";
-const USERS_DB: &[u8] = b"root:0:a1b2c3d4e5f60718:ee8ba52143d484d0d5570699d9995cfb97d0cdf0f859c4ef79a54d9d862ac33e:vaults/root:15\nuser:1000:0102030405060708:2dfb8795cbc4d26515005708c8fb9ca54a5b22813189d3aa4f2f0b3ebe84f3e3:vaults/user:3\n";
+const USERS_DB: &[u8] = b"progen:1:a1b2c3d4e5f60718:ee8ba52143d484d0d5570699d9995cfb97d0cdf0f859c4ef79a54d9d862ac33e:vaults/progen:7\nuser:1000:0102030405060708:2dfb8795cbc4d26515005708c8fb9ca54a5b22813189d3aa4f2f0b3ebe84f3e3:vaults/user:3\n";
 const USER_WELCOME: &[u8] = b"Welcome to your sovereign personal vault space (/vaults/user).\nYou have full read/write authority within this vault.\n\0";
 
 impl CapGraph {
@@ -282,7 +282,7 @@ impl CapGraph {
 
         // 3. vaults/ Directory Map
         let vaults_id = self.add_map(0, "vaults", RIGHTS_ALL);
-        let root_vault_id = self.add_map(vaults_id, "root", RIGHTS_ALL);
+        let root_vault_id = self.add_map(vaults_id, "progen", RIGHTS_ALL);
         let user_vault_id = self.add_map(vaults_id, "user", RIGHTS_ALL);
 
         // 4. edps/ Directory Map (Capability Endpoints)

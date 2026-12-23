@@ -201,3 +201,58 @@ pub fn hex_decode(hex: &[u8], out: &mut [u8]) -> usize {
     }
     out_idx
 }
+
+/// Derives a 64-character hex Hardware/CPU key from CPUID leaves 0 and 1.
+/// Used to bind the sovereign `genesis` account to the physical CPU/platform.
+pub fn cpu_hardware_key(out_hex: &mut [u8; 64]) {
+    let mut raw = [0u8; 32];
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut eax0: u32;
+        let mut ebx0: u32;
+        let mut ecx0: u32;
+        let mut edx0: u32;
+        core::arch::asm!(
+            "push rbx",
+            "mov eax, 0",
+            "cpuid",
+            "mov {b:e}, ebx",
+            "pop rbx",
+            out("eax") eax0,
+            b = out(reg) ebx0,
+            out("ecx") ecx0,
+            out("edx") edx0,
+            options(nomem, preserves_flags),
+        );
+
+        let mut eax1: u32;
+        let mut ebx1: u32;
+        let mut ecx1: u32;
+        let mut edx1: u32;
+        core::arch::asm!(
+            "push rbx",
+            "mov eax, 1",
+            "cpuid",
+            "mov {b:e}, ebx",
+            "pop rbx",
+            out("eax") eax1,
+            b = out(reg) ebx1,
+            out("ecx") ecx1,
+            out("edx") edx1,
+            options(nomem, preserves_flags),
+        );
+
+        raw[0..4].copy_from_slice(&eax0.to_le_bytes());
+        raw[4..8].copy_from_slice(&ebx0.to_le_bytes());
+        raw[8..12].copy_from_slice(&ecx0.to_le_bytes());
+        raw[12..16].copy_from_slice(&edx0.to_le_bytes());
+        raw[16..20].copy_from_slice(&eax1.to_le_bytes());
+        raw[20..24].copy_from_slice(&ebx1.to_le_bytes());
+        raw[24..28].copy_from_slice(&ecx1.to_le_bytes());
+        raw[28..32].copy_from_slice(&edx1.to_le_bytes());
+    }
+
+    let digest = sha256_digest(&raw);
+    hex_encode(&digest, out_hex);
+}

@@ -28,9 +28,39 @@ pub struct SessionState {
 impl SessionState {
     pub const fn root() -> Self {
         let mut name = [0u8; 32];
-        name[0] = b'r'; name[1] = b'o'; name[2] = b'o'; name[3] = b't';
+        let n = b"progen";
+        let mut j = 0;
+        while j < n.len() {
+            name[j] = n[j];
+            j += 1;
+        }
         let mut home = [0u8; 32];
-        let h = b"vaults/root";
+        let h = b"vaults/progen";
+        let mut i = 0;
+        while i < h.len() {
+            home[i] = h[i];
+            i += 1;
+        }
+        Self {
+            uid: 1,
+            name,
+            name_len: n.len(),
+            rights: 0b0111, // READ | WRITE | EXEC (no GRANT / raw Slot 7)
+            home,
+            home_len: h.len(),
+        }
+    }
+
+    pub const fn genesis() -> Self {
+        let mut name = [0u8; 32];
+        let n = b"genesis";
+        let mut j = 0;
+        while j < n.len() {
+            name[j] = n[j];
+            j += 1;
+        }
+        let mut home = [0u8; 32];
+        let h = b"vaults/progen";
         let mut i = 0;
         while i < h.len() {
             home[i] = h[i];
@@ -39,8 +69,8 @@ impl SessionState {
         Self {
             uid: 0,
             name,
-            name_len: 4,
-            rights: 0b1111,
+            name_len: n.len(),
+            rights: 0b1111, // Full sovereign authority
             home,
             home_len: h.len(),
         }
@@ -51,11 +81,34 @@ impl SessionState {
     }
 
     pub fn home_str(&self) -> &str {
-        core::str::from_utf8(&self.home[..self.home_len]).unwrap_or("vaults/root")
+        core::str::from_utf8(&self.home[..self.home_len]).unwrap_or("vaults/progen")
     }
 }
 
 pub static mut CURRENT_SESSION: SessionState = SessionState::root();
+
+/// Hardware-bound Genesis Seal state (rolling Exit Key + monotonic counter)
+pub static mut GENESIS_EXIT_COUNTER: u64 = 1;
+pub static mut GENESIS_EXIT_KEY: [u8; 16] = *b"AXIOM-INIT-00001";
+
+fn rotate_genesis_exit_key() -> [u8; 16] {
+    let mut cpu_hex = [0u8; 64];
+    cpu_hardware_key(&mut cpu_hex);
+    unsafe {
+        GENESIS_EXIT_COUNTER = GENESIS_EXIT_COUNTER.wrapping_add(1);
+        let mut buf = [0u8; 88];
+        buf[0..64].copy_from_slice(&cpu_hex);
+        buf[64..80].copy_from_slice(&GENESIS_EXIT_KEY);
+        buf[80..88].copy_from_slice(&GENESIS_EXIT_COUNTER.to_le_bytes());
+        let digest = sha256_digest(&buf);
+        let mut hex = [0u8; 64];
+        hex_encode(&digest, &mut hex);
+        let mut next = [0u8; 16];
+        next.copy_from_slice(&hex[0..16]);
+        GENESIS_EXIT_KEY = next;
+        next
+    }
+}
 
 fn verify_user_password(user: &str, password: &[u8]) -> bool {
     let graph = unsafe { &mut GRAPH };
@@ -338,14 +391,6 @@ fn execute_command(input: &str, current_map: &mut usize, cwd: &mut [u8; 64], cwd
         (false, input)
     };
 
-    let sess = unsafe { &CURRENT_SESSION };
-    if is_curr && sess.uid != 0 {
-        ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
-        println!("curr: permission denied: UID 0 required to bypass capability ledger");
-        ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
-        return;
-    }
-
     let is_background = effective_input.ends_with('&');
     let effective_input = if is_background {
         effective_input[..effective_input.len() - 1].trim()
@@ -616,21 +661,30 @@ fn execute_command(input: &str, current_map: &mut usize, cwd: &mut [u8; 64], cwd
                 println!("  -h, --help    Show this command reference manual");
                 return;
             }
+            let sess = unsafe { &CURRENT_SESSION };
+            let has_grant = (sess.rights & 0b1000) != 0;
             ConsoleWriter::set_color(0x002EE59D, 0x00101418); // Emerald Green
-            println!("[ CSPACE AUTHORITY INVENTORY ]");
+            println!("[ ACTIVE SESSION AUTHORITY ]");
             ConsoleWriter::set_color(0x00E0E0E0, 0x00101418);
-            println!("  Slot 1: CNodeCap     - Master CDT Root Authority");
-            println!("  Slot 2: VSpaceCap    - Genesis Sovereign PML4 (CR3)");
-            println!("  Slot 3: TCBCap       - Genesis Thread Control Block (PID 1)");
-            println!("  Slot 5: EndpointCap  - Console / Video Subsystem (1280x720)");
-            println!("  Slot 7: EndpointCap  - Persistent Storage Drive (ATA PIO / edps/drives/ata0)");
+            println!("  Principal:    {} (UID: {})", sess.name_str(), sess.uid);
+            println!("  Home Vault:   /{}", sess.home_str());
+            println!("  Rights Mask:  0b{:04b} [{}]", sess.rights, if has_grant { "ALL / SOVEREIGN" } else if sess.uid <= 1 { "READ|WRITE|EXEC (PROGEN)" } else { "READ|WRITE (ATTENUATED)" });
+            println!("  Slot 5 (OUT): EndpointCap  - Console / Video Subsystem (1280x720)");
+            println!("  Slot 6 (IN):  EndpointCap  - Keyboard Input Stream");
+            if has_grant {
+                println!("  Slot 7 (RAW): EndpointCap  - ATA Storage Drive (GRANTED)");
+            } else {
+                ConsoleWriter::set_color(0x00FFD166, 0x00101418);
+                println!("  Slot 7 (RAW): [STRIPPED]   - No raw disk access in child CNodes");
+                ConsoleWriter::set_color(0x00E0E0E0, 0x00101418);
+            }
             ConsoleWriter::set_color(0x002EE59D, 0x00101418);
             println!("[ SECURITY INVARIANTS ]");
             ConsoleWriter::set_color(0x00E0E0E0, 0x00101418);
             println!("  Filesystem: Object-Oriented Structural Graph (Zero Ambient Root)");
             println!("  Privilege Level: Ring 3 User Mode (CPL = 3)");
             println!("  Ledger Security: Attenuated Least-Privilege Execution (/meta/caps.ledger)");
-            println!("  Execution Buffer: 0x500000 (C / ASM Standalone Binaries)");
+            println!("  Genesis Seal: Hardware CPUID Key + Rolling Exit Key");
             return;
         },
         "cd" => {
@@ -686,7 +740,56 @@ fn execute_command(input: &str, current_map: &mut usize, cwd: &mut [u8; 64], cwd
                 println!("  -h, --help    Show this command reference manual");
                 return;
             }
-            let target = if arg_str.is_empty() { "root" } else { arg_str.trim() };
+            let target = if arg_str.is_empty() { "progen" } else { arg_str.trim() };
+            let caller_uid = unsafe { CURRENT_SESSION.uid };
+
+            // Block unprivileged users from escalating to progen or genesis
+            if caller_uid >= 1000 && (target == "progen" || target == "genesis" || target == "root") {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("su: permission denied: unprivileged users cannot switch to '{}'", target);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                return;
+            }
+
+            // Hardware-bound multi-factor authentication for the `genesis` system account
+            if target == "genesis" {
+                print!("System Password: ");
+                let mut pw_buf = [0u8; 64];
+                let pw_len = match ConsoleReader::read_password(&mut pw_buf, true) {
+                    Some(l) => l,
+                    None => return,
+                };
+                if !verify_user_password("progen", &pw_buf[..pw_len]) {
+                    ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                    println!("su: genesis seal rejected (invalid system password)");
+                    ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                    return;
+                }
+
+                let mut cpu_hex = [0u8; 64];
+                cpu_hardware_key(&mut cpu_hex);
+                let cpu_prefix = core::str::from_utf8(&cpu_hex[..16]).unwrap_or("0000000000000000");
+                print!("Previous Exit Key (CPU {}): ", cpu_prefix);
+                let mut ek_buf = [0u8; 32];
+                let ek_len = match ConsoleReader::read_password(&mut ek_buf, true) {
+                    Some(l) => l,
+                    None => return,
+                };
+                let valid = unsafe { ek_len == 16 && &ek_buf[..16] == &GENESIS_EXIT_KEY[..] };
+                if !valid {
+                    ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                    println!("su: genesis seal rejected (invalid or stale exit key)");
+                    ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                    return;
+                }
+
+                unsafe { CURRENT_SESSION = SessionState::genesis(); }
+                ConsoleWriter::set_color(0x006EBA87, 0x00101418);
+                println!("Genesis Seal verified (Password + CPUID + Exit Key). Sovereign mode active.");
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                return;
+            }
+
             let graph = unsafe { &mut GRAPH };
             let db_token = match graph.lookup(0, "meta/users.db") {
                 Some(t) => t,
@@ -758,7 +861,7 @@ fn execute_command(input: &str, current_map: &mut usize, cwd: &mut [u8; 64], cwd
                 return;
             }
             let sess = unsafe { &CURRENT_SESSION };
-            if sess.uid != 0 {
+            if sess.uid > 1 {
                 ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
                 println!("useradd: Permission denied (UID 0 required)");
                 ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
@@ -1011,21 +1114,31 @@ fn execute_command(input: &str, current_map: &mut usize, cwd: &mut [u8; 64], cwd
         },
         "logout" | "exit" => {
             let sess = unsafe { &mut CURRENT_SESSION };
-            if sess.uid != 0 {
+            if sess.uid == 0 {
+                // Exiting Genesis: rotate the rolling Exit Key and return to progen
+                let next_key = rotate_genesis_exit_key();
+                let key_str = core::str::from_utf8(&next_key).unwrap_or("ERROR");
+                *sess = SessionState::root();
+                ConsoleWriter::set_color(0x00FFD166, 0x00101418);
+                println!("Genesis session closed. NEW EXIT KEY (save this!): {}", key_str);
+                ConsoleWriter::set_color(0x006EBA87, 0x00101418);
+                println!("Switched back to 'progen' maintainer session.");
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+            } else if sess.uid >= 1000 {
                 *sess = SessionState::root();
                 let graph = unsafe { &mut GRAPH };
-                if let Some(vr) = graph.lookup(0, "vaults/root") {
+                if let Some(vr) = graph.lookup(0, "vaults/progen") {
                     *current_map = vr.target_id;
-                    let vr_bytes = b"vaults/root";
+                    let vr_bytes = b"vaults/progen";
                     cwd[..vr_bytes.len()].copy_from_slice(vr_bytes);
                     *cwd_len = vr_bytes.len();
                 }
                 ConsoleWriter::set_color(0x006EBA87, 0x00101418);
-                println!("Session terminated. Switched back to sovereign root.");
+                println!("Session terminated. Switched back to 'progen'.");
                 ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
             } else {
                 ConsoleWriter::set_color(0x00FFD166, 0x00101418);
-                println!("Genesis root session cannot exit. Use 'reboot' or 'poweroff'.");
+                println!("Progen session cannot exit. Use 'reboot' or 'poweroff'.");
                 ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
             }
             return;
@@ -1393,9 +1506,9 @@ fn dispatch_binary(
                 let (res_buf, res_len) = resolve_path(cur_str, fpath, sess.home_str());
                 let res_str = core::str::from_utf8(&res_buf[..res_len]).unwrap_or("");
 
-                if sess.uid != 0 && (res_str == "vaults/root" || res_str.starts_with("vaults/root/")) {
+                if sess.uid != 0 && (res_str == "vaults/root" || res_str.starts_with("vaults/root/") || res_str == "meta/users.db") {
                     ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
-                    println!("{}: permission denied: insufficient capability rights for /vaults/root", cmd);
+                    println!("{}: permission denied: insufficient capability rights for /{}", cmd, res_str);
                     ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
                     return Err("Permission denied");
                 }
@@ -1461,7 +1574,7 @@ fn dispatch_binary(
     let sess = unsafe { &CURRENT_SESSION };
     let keyring = CapKeyring {
         user_id: sess.uid,
-        rights: if is_curr { 0b1111 } else { sess.rights },
+        rights: if is_curr { sess.rights } else { 0b0011 & sess.rights },
         storage_cap: storage_cap_val,
         console_cap: console_cap_val,
         user_name: sess.name,

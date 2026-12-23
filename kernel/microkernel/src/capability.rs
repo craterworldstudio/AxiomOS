@@ -583,8 +583,11 @@ pub unsafe fn sys_task_spawn(
         child_cnode.slots[6].insert(*c6);
     }
 
-    if let Some(c7) = &cnode.slots[7].capability {
-        child_cnode.slots[7].insert(*c7);
+    // Slot 7 (Raw Storage): Only delegate to tasks with GRANT authority (0b1000)
+    if (params.rights & 0b1000) != 0 {
+        if let Some(c7) = &cnode.slots[7].capability {
+            child_cnode.slots[7].insert(*c7);
+        }
     }
 
     child_tcb.pid = child_pid;
