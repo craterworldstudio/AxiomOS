@@ -91,10 +91,29 @@ pub static mut CURRENT_SESSION: SessionState = SessionState::root();
 pub static mut GENESIS_EXIT_COUNTER: u64 = 1;
 pub static mut GENESIS_EXIT_KEY: [u8; 16] = *b"AXIOM-INIT-00001";
 
+fn load_genesis_seal() {
+    let graph = unsafe { &mut GRAPH };
+    if let Some(tok) = graph.lookup(0, "meta/genesis.seal") {
+        let s = graph.nodes[tok.target_id].content_str().trim();
+        let mut parts = s.split(':');
+        if let (Some(cnt_s), Some(key_s)) = (parts.next(), parts.next()) {
+            if let Some(cnt) = CapGraph::parse_u32(cnt_s) {
+                let kb = key_s.as_bytes();
+                if kb.len() == 16 {
+                    unsafe {
+                        GENESIS_EXIT_COUNTER = cnt as u64;
+                        GENESIS_EXIT_KEY.copy_from_slice(kb);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn rotate_genesis_exit_key() -> [u8; 16] {
     let mut cpu_hex = [0u8; 64];
     cpu_hardware_key(&mut cpu_hex);
-    unsafe {
+    let next = unsafe {
         GENESIS_EXIT_COUNTER = GENESIS_EXIT_COUNTER.wrapping_add(1);
         let mut buf = [0u8; 88];
         buf[0..64].copy_from_slice(&cpu_hex);
@@ -107,7 +126,16 @@ fn rotate_genesis_exit_key() -> [u8; 16] {
         next.copy_from_slice(&hex[0..16]);
         GENESIS_EXIT_KEY = next;
         next
-    }
+    };
+
+    // Persist rotated seal to /meta/genesis.seal (counter:key)
+    let mut seal_buf = [0u8; 32];
+    let c_len = CapGraph::write_u32_dec(&mut seal_buf, unsafe { GENESIS_EXIT_COUNTER as u32 });
+    seal_buf[c_len] = b':';
+    seal_buf[c_len + 1..c_len + 17].copy_from_slice(&next);
+    seal_buf[c_len + 17] = b'\n';
+    let _ = unsafe { GRAPH.write_file(0, "meta/genesis.seal", &seal_buf[..c_len + 18]) };
+    next
 }
 
 fn verify_user_password(user: &str, password: &[u8]) -> bool {
@@ -233,17 +261,18 @@ pub extern "C" fn _start() -> ! {
 
         // Initialize Sovereign Object-Oriented Structural Graph (CapGraph)
         unsafe { GRAPH.init(); }
+        load_genesis_seal();
 
         let mut current_map = 0; // Map Node 0: Root Entry Map
         let mut cwd: [u8; 64] = [0; 64];
         cwd[0] = b'/';
         let mut cwd_len: usize = 1;
 
-        // Default initial domain: vaults/root
-        if let Some(vr) = unsafe { GRAPH.lookup(0, "vaults/root") } {
+        // Default initial domain: vaults/progen
+        if let Some(vr) = unsafe { GRAPH.lookup(0, "vaults/progen") } {
             if unsafe { GRAPH.nodes[vr.target_id].kind == GraphObjectKind::DirectoryMap } {
                 current_map = vr.target_id;
-                let vr_bytes = b"vaults/root";
+                let vr_bytes = b"vaults/progen";
                 cwd[..vr_bytes.len()].copy_from_slice(vr_bytes);
                 cwd_len = vr_bytes.len();
             }
@@ -256,11 +285,18 @@ pub extern "C" fn _start() -> ! {
 
             let sess = unsafe { &CURRENT_SESSION };
             if sess.uid == 0 {
+                ConsoleWriter::set_color(0x00FFD166, 0x00101418); // Sovereign Amber
+                if let Ok(p) = core::str::from_utf8(&cwd[..cwd_len]) {
+                    print!("genesis@axiom:{}# ", p);
+                } else {
+                    print!("genesis@axiom:vaults/progen# ");
+                }
+            } else if sess.uid == 1 {
                 ConsoleWriter::set_color(0x005CB3E6, 0x00101418); // Soft Sovereign Cyan
                 if let Ok(p) = core::str::from_utf8(&cwd[..cwd_len]) {
-                    print!("root@axiom:{}# ", p);
+                    print!("progen@axiom:{}# ", p);
                 } else {
-                    print!("root@axiom:vaults/root# ");
+                    print!("progen@axiom:vaults/progen# ");
                 }
             } else {
                 ConsoleWriter::set_color(0x006EBA87, 0x00101418); // Calm Sage / Attenuation Green
@@ -581,6 +617,11 @@ fn execute_command(input: &str, current_map: &mut usize, cwd: &mut [u8; 64], cwd
             println!("  status / icap        - Inspect CSpace authority and security invariants");
             println!("  cd <path>            - Change working directory");
             println!("  pwd                  - Print current directory path");
+            println!("  mkdir <dir>          - Create a capability directory map");
+            println!("  touch <file>         - Create an empty file blob");
+            println!("  rm <path>            - Remove a file or empty directory");
+            println!("  cp <src> <dst>       - Copy a file");
+            println!("  mv <src> <dst>       - Move or rename a file");
             println!("  clear                - Clear console canvas");
             println!("  su [user]            - Switch active user identity (prompts for password)");
             println!("  useradd <user>       - Add a new sovereign user account (UID 0 only)");
@@ -1160,6 +1201,114 @@ fn execute_command(input: &str, current_map: &mut usize, cwd: &mut [u8; 64], cwd
             }
             return;
         },
+        "mkdir" => {
+            if arg_str.is_empty() || arg_str == "-h" || arg_str == "--help" {
+                println!("Usage: mkdir <dir>");
+                return;
+            }
+            let sess = unsafe { &CURRENT_SESSION };
+            let cur_str = core::str::from_utf8(&cwd[..*cwd_len]).unwrap_or("/");
+            let (res_buf, res_len) = resolve_path(cur_str, arg_str.trim(), sess.home_str());
+            let res_str = core::str::from_utf8(&res_buf[..res_len]).unwrap_or("");
+            if sess.uid >= 1000 && (res_str.starts_with("vaults/progen") || res_str.starts_with("meta") || res_str.starts_with("apps/sys")) {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("mkdir: permission denied: /{}", res_str);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                return;
+            }
+            if let Err(e) = unsafe { GRAPH.mkdir_path(0, res_str, RIGHTS_ALL) } {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("mkdir: {}: {}", arg_str, e);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+            }
+            return;
+        },
+        "touch" => {
+            if arg_str.is_empty() || arg_str == "-h" || arg_str == "--help" {
+                println!("Usage: touch <file>");
+                return;
+            }
+            let sess = unsafe { &CURRENT_SESSION };
+            let cur_str = core::str::from_utf8(&cwd[..*cwd_len]).unwrap_or("/");
+            let (res_buf, res_len) = resolve_path(cur_str, arg_str.trim(), sess.home_str());
+            let res_str = core::str::from_utf8(&res_buf[..res_len]).unwrap_or("");
+            if sess.uid >= 1000 && (res_str.starts_with("vaults/progen") || res_str.starts_with("meta") || res_str.starts_with("apps/sys")) {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("touch: permission denied: /{}", res_str);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                return;
+            }
+            if unsafe { GRAPH.lookup(0, res_str) }.is_none() {
+                if let Err(e) = unsafe { GRAPH.write_file(0, res_str, b"") } {
+                    ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                    println!("touch: {}: {}", arg_str, e);
+                    ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                }
+            }
+            return;
+        },
+        "rm" => {
+            if arg_str.is_empty() || arg_str == "-h" || arg_str == "--help" {
+                println!("Usage: rm <path>");
+                return;
+            }
+            let sess = unsafe { &CURRENT_SESSION };
+            let cur_str = core::str::from_utf8(&cwd[..*cwd_len]).unwrap_or("/");
+            let (res_buf, res_len) = resolve_path(cur_str, arg_str.trim(), sess.home_str());
+            let res_str = core::str::from_utf8(&res_buf[..res_len]).unwrap_or("");
+            if res_str == "meta" || res_str.starts_with("meta/") || res_str == "apps/sys" || res_str.starts_with("apps/sys/") {
+                if sess.uid != 0 {
+                    ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                    println!("rm: permission denied: /{} is protected (genesis required)", res_str);
+                    ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                    return;
+                }
+            }
+            if sess.uid >= 1000 && res_str.starts_with("vaults/progen") {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("rm: permission denied: /{}", res_str);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                return;
+            }
+            if let Err(e) = unsafe { GRAPH.remove_path(0, res_str) } {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("rm: {}: {}", arg_str, e);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+            }
+            return;
+        },
+        "cp" | "mv" => {
+            let mut parts = arg_str.split_whitespace();
+            let src_arg = parts.next().unwrap_or("");
+            let dst_arg = parts.next().unwrap_or("");
+            if src_arg.is_empty() || dst_arg.is_empty() {
+                println!("Usage: {} <src> <dst>", cmd);
+                return;
+            }
+            let sess = unsafe { &CURRENT_SESSION };
+            let cur_str = core::str::from_utf8(&cwd[..*cwd_len]).unwrap_or("/");
+            let (sbuf, slen) = resolve_path(cur_str, src_arg, sess.home_str());
+            let (dbuf, dlen) = resolve_path(cur_str, dst_arg, sess.home_str());
+            let s_str = core::str::from_utf8(&sbuf[..slen]).unwrap_or("");
+            let d_str = core::str::from_utf8(&dbuf[..dlen]).unwrap_or("");
+            if sess.uid >= 1000 && (s_str.starts_with("vaults/progen") || d_str.starts_with("vaults/progen") || d_str.starts_with("meta") || d_str.starts_with("apps/sys") || s_str == "meta/users.db" || s_str == "meta/genesis.seal") {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("{}: permission denied", cmd);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+                return;
+            }
+            let res = if cmd == "cp" {
+                unsafe { GRAPH.copy_file(0, s_str, d_str) }
+            } else {
+                unsafe { GRAPH.move_file(0, s_str, d_str) }
+            };
+            if let Err(e) = res {
+                ConsoleWriter::set_color(0x00FF4B4B, 0x00101418);
+                println!("{}: {}", cmd, e);
+                ConsoleWriter::set_color(0x00D8DEE9, 0x00101418);
+            }
+            return;
+        },
         "clear" => {
             if arg_str == "-h" || arg_str == "--help" {
                 ConsoleWriter::set_color(0x00FFD166, 0x00101418);
@@ -1423,6 +1572,25 @@ fn dispatch_binary(
             let total2 = pfx.len() + clen;
             if let Ok(bp_str) = core::str::from_utf8(&bin_path2[..total2]) {
                 target_token = graph.lookup(0, bp_str);
+            }
+        }
+
+        // Fallback: search user-installed capability packages (/apps/pkg/<cmd>.bin and /apps/pkg/<cmd>)
+        if target_token.is_none() {
+            let pkg_pfx = b"apps/pkg/";
+            let mut pkg_path: [u8; 64] = [0; 64];
+            pkg_path[..pkg_pfx.len()].copy_from_slice(pkg_pfx);
+            pkg_path[pkg_pfx.len()..pkg_pfx.len() + clen].copy_from_slice(&cmd_bytes[..clen]);
+            pkg_path[pkg_pfx.len() + clen..pkg_pfx.len() + clen + ext.len()].copy_from_slice(ext);
+            let pkg_total = pkg_pfx.len() + clen + ext.len();
+            if let Ok(bp_str) = core::str::from_utf8(&pkg_path[..pkg_total]) {
+                target_token = graph.lookup(0, bp_str);
+            }
+            if target_token.is_none() {
+                let pkg_total2 = pkg_pfx.len() + clen;
+                if let Ok(bp_str) = core::str::from_utf8(&pkg_path[..pkg_total2]) {
+                    target_token = graph.lookup(0, bp_str);
+                }
             }
         }
     }

@@ -1021,6 +1021,124 @@ impl CapGraph {
         }
         Err("Ledger buffer full")
     }
+
+    /// Splits a normalized path into (parent_path, leaf_name).
+    fn split_parent_leaf(path: &str) -> Option<(&str, &str)> {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(pos) = trimmed.rfind('/') {
+            Some((&trimmed[..pos], &trimmed[pos + 1..]))
+        } else {
+            Some(("", trimmed))
+        }
+    }
+
+    /// Creates a directory map at `path` (parent must already exist).
+    pub fn mkdir_path(&mut self, start_map_id: usize, path: &str, rights: u8) -> Result<usize, &'static str> {
+        let (parent, leaf) = Self::split_parent_leaf(path).ok_or("Invalid path")?;
+        let parent_id = if parent.is_empty() {
+            start_map_id
+        } else {
+            match self.lookup(start_map_id, parent) {
+                Some(t) if self.nodes[t.target_id].kind == GraphObjectKind::DirectoryMap => t.target_id,
+                Some(_) => return Err("Parent is not a directory"),
+                None => return Err("Parent directory does not exist"),
+            }
+        };
+
+        // Reject if entry already exists
+        let pnode = &self.nodes[parent_id];
+        for link in pnode.entries.iter() {
+            if link.in_use && link.name_str() == leaf {
+                return Err("File or directory already exists");
+            }
+        }
+
+        let new_id = self.add_map(parent_id, leaf, rights);
+        if new_id == 0 {
+            Err("CapGraph out of nodes")
+        } else {
+            Ok(new_id)
+        }
+    }
+
+    /// Unlinks a file blob or empty directory map from its parent directory map.
+    pub fn remove_path(&mut self, start_map_id: usize, path: &str) -> Result<(), &'static str> {
+        let (parent, leaf) = Self::split_parent_leaf(path).ok_or("Cannot remove root")?;
+        let parent_id = if parent.is_empty() {
+            start_map_id
+        } else {
+            match self.lookup(start_map_id, parent) {
+                Some(t) if self.nodes[t.target_id].kind == GraphObjectKind::DirectoryMap => t.target_id,
+                _ => return Err("No such file or directory"),
+            }
+        };
+
+        let mut found_slot: Option<usize> = None;
+        let mut target_id = 0usize;
+        {
+            let pnode = &self.nodes[parent_id];
+            for (idx, link) in pnode.entries.iter().enumerate() {
+                if link.in_use && link.name_str() == leaf {
+                    found_slot = Some(idx);
+                    target_id = link.token.target_id;
+                    break;
+                }
+            }
+        }
+
+        let slot = found_slot.ok_or("No such file or directory")?;
+        let target_kind = self.nodes[target_id].kind;
+        if target_kind == GraphObjectKind::DeviceEndpoint {
+            return Err("Cannot remove device endpoint");
+        }
+        if target_kind == GraphObjectKind::DirectoryMap {
+            let has_children = self.nodes[target_id].entries.iter().any(|l| l.in_use);
+            if has_children {
+                return Err("Directory not empty");
+            }
+        }
+
+        self.nodes[parent_id].entries[slot].in_use = false;
+        self.nodes[parent_id].entries[slot].name_len = 0;
+        if self.nodes[parent_id].entry_count > 0 {
+            self.nodes[parent_id].entry_count -= 1;
+        }
+        if target_id != 0 {
+            self.nodes[target_id].in_use = false;
+            self.nodes[target_id].kind = GraphObjectKind::Unused;
+            self.nodes[target_id].data_len = 0;
+            self.nodes[target_id].data_ptr = core::ptr::null();
+        }
+        let _ = self.sync_disk();
+        Ok(())
+    }
+
+    /// Copies a file blob from `src` to `dst` and persists to disk.
+    pub fn copy_file(&mut self, start_map_id: usize, src: &str, dst: &str) -> Result<usize, &'static str> {
+        let src_token = self.lookup(start_map_id, src).ok_or("Source not found")?;
+        let src_node = &self.nodes[src_token.target_id];
+        if src_node.kind != GraphObjectKind::Blob {
+            return Err("Source is not a file");
+        }
+        let mut buf = [0u8; MAX_DYNAMIC_DATA];
+        let clen = core::cmp::min(src_node.data_len, MAX_DYNAMIC_DATA);
+        if clen > 0 && !src_node.data_ptr.is_null() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(src_node.data_ptr, buf.as_mut_ptr(), clen);
+            }
+        }
+        self.write_file(start_map_id, dst, &buf[..clen])
+    }
+
+    /// Moves/renames a file blob from `src` to `dst`.
+    pub fn move_file(&mut self, start_map_id: usize, src: &str, dst: &str) -> Result<usize, &'static str> {
+        let new_id = self.copy_file(start_map_id, src, dst)?;
+        let _ = self.remove_path(start_map_id, src);
+        Ok(new_id)
+    }
 }
 
 /// Canonicalizes a relative or step-back path against a working directory.
